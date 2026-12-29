@@ -1,0 +1,507 @@
+package app.valorance.vista
+import android.accessibilityservice.AccessibilityService
+import android.animation.ValueAnimator
+import android.app.KeyguardManager
+import android.app.usage.UsageStatsManager
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.*
+import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
+import android.view.*
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.InputMethodManager
+import android.widget.Toast
+import kotlin.math.abs
+
+class Edges: AccessibilityService(){
+    private val windows by lazy {getSystemService(WindowManager::class.java)}
+    private val strips=mutableListOf<View>()
+    private val timer=Handler(Looper.getMainLooper())
+    private val apps=mutableListOf<String>()
+    private var cursor=-1
+    private var pending:String?=null
+    private var until=0L
+    private var activePkg:String?=null
+    private val browsers=setOf(
+        "com.vivaldi.browser","com.android.chrome","com.brave.browser",
+        "com.microsoft.emmx","com.kiwibrowser.browser","com.opera.browser",
+        "org.mozilla.firefox","com.sec.android.app.sbrowser"
+    )
+    private fun locked()=getSystemService(KeyguardManager::class.java).isKeyguardLocked
+    private fun isIme(pkg:String):Boolean{
+        val imm=getSystemService(InputMethodManager::class.java)?:return false
+        return imm.enabledInputMethodList.any{it.packageName==pkg}
+    }
+    override fun onAccessibilityEvent(event:AccessibilityEvent?){
+        if(event?.eventType!=AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || locked())return
+        val name=event.packageName?.toString()?:return
+        if(name=="com.android.systemui"||name=="com.miui.home"||name=="android"||isIme(name))return
+        activePkg=name
+        if(pending!=null && android.os.SystemClock.uptimeMillis()<until && pending!=name)return
+        pending=null
+        if(name==packageName){cursor=-1;return}
+        if(apps.getOrNull(cursor)==name || packageManager.getLaunchIntentForPackage(name)==null)return
+        apps.remove(name);apps.add(0,name)
+        if(apps.size>12)apps.removeAt(12)
+        cursor=0
+    }
+    private fun seedRecentApps(){
+        val usm=getSystemService(UsageStatsManager::class.java)?:return
+        val imes=getSystemService(InputMethodManager::class.java)?.enabledInputMethodList?.map{it.packageName}?.toSet()?:emptySet()
+        val now=System.currentTimeMillis()
+        val stats=runCatching{usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY,now-86_400_000L,now)}.getOrNull()?:return
+        val ranked=stats.filter{it.lastTimeUsed>0L}
+            .groupBy{it.packageName}
+            .mapValues{(_,v)->v.maxOf{it.lastTimeUsed}}
+            .entries.sortedByDescending{it.value}
+            .map{it.key}
+            .filter{pkg->
+                pkg!=packageName&&pkg!="com.android.systemui"&&pkg!="com.miui.home"&&pkg!="android"&&pkg !in imes&&
+                    packageManager.getLaunchIntentForPackage(pkg)!=null
+            }
+            .take(12)
+        if(ranked.isEmpty())return
+        for(pkg in ranked){
+            if(pkg !in apps && apps.size<12)apps.add(pkg)
+        }
+    }
+    private fun syncCursor(){
+        val fg=rootInActiveWindow?.packageName?.toString()?:activePkg
+        if(fg==null||fg=="com.android.systemui"||fg=="com.miui.home"||fg=="android"||isIme(fg))return
+        if(fg==packageName){cursor=-1;return}
+        val idx=apps.indexOf(fg)
+        if(idx>=0){cursor=idx;return}
+        if(packageManager.getLaunchIntentForPackage(fg)!=null){
+            apps.add(0,fg)
+            if(apps.size>12)apps.removeAt(12)
+            cursor=0
+        }
+    }
+    private fun peekApp(step:Int):String?{
+        var index=cursor+step
+        while(index in apps.indices){
+            val name=apps[index]
+            if(packageManager.getLaunchIntentForPackage(name)!=null)return name
+            index+=step
+        }
+        return null
+    }
+    private fun appInfo(pkg:String?):Pair<String,Drawable?>{
+        if(pkg==null)return "" to null
+        return runCatching{
+            val ai=packageManager.getApplicationInfo(pkg,0)
+            packageManager.getApplicationLabel(ai).toString() to packageManager.getApplicationIcon(ai)
+        }.getOrElse{"" to null}
+    }
+    private fun switchApp(step:Int):Boolean{
+        var index=cursor+step
+        while(index in apps.indices){
+            val name=apps[index]
+            val intent=packageManager.getLaunchIntentForPackage(name)
+            if(intent!=null && runCatching{
+                startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.isSuccess){
+                pending=name;until=android.os.SystemClock.uptimeMillis()+850
+                cursor=index
+                return true
+            }
+            index+=step
+        }
+        return false
+    }
+    private fun findForwardNode(root:AccessibilityNodeInfo?,pkg:String):AccessibilityNodeInfo?{
+        if(root==null)return null
+        val ids=listOf("$pkg:id/forward_button","$pkg:id/forward_menu_id","$pkg:id/forward","$pkg:id/menu_forward")
+        for(id in ids){
+            val list=runCatching{root.findAccessibilityNodeInfosByViewId(id)}.getOrNull()?:continue
+            for(n in list){
+                if(n.isClickable && n.isVisibleToUser)return n
+            }
+        }
+        val queue=ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited=0
+        while(queue.isNotEmpty() && visited<120){
+            val cur=queue.removeFirst();visited++
+            val desc=cur.contentDescription?.toString()?.trim()?:""
+            if(cur.isClickable && cur.isVisibleToUser && (desc.equals("Forward",true)||desc.equals("Go forward",true))){
+                return cur
+            }
+            for(i in 0 until cur.childCount){
+                cur.getChild(i)?.let{queue.add(it)}
+            }
+        }
+        return null
+    }
+    private fun performForward(v:View){
+        if(locked())return
+        val root=rootInActiveWindow
+        val pkg=root?.packageName?.toString()?:activePkg?:""
+        val direct=findForwardNode(root,pkg)
+        if(direct!=null){
+            if(direct.isEnabled && direct.performAction(AccessibilityNodeInfo.ACTION_CLICK)){
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }else{
+                v.performHapticFeedback(HapticFeedbackConstants.REJECT)
+            }
+            return
+        }
+        if(pkg in browsers && root!=null){
+            val menu=runCatching{root.findAccessibilityNodeInfosByViewId("$pkg:id/menu_button")}.getOrNull()
+                ?.firstOrNull{it.isClickable && it.isVisibleToUser}
+            if(menu!=null && menu.performAction(AccessibilityNodeInfo.ACTION_CLICK)){
+                timer.postDelayed({
+                    val r2=rootInActiveWindow
+                    val fwd=findForwardNode(r2,pkg)
+                    if(fwd!=null && fwd.isEnabled && fwd.performAction(AccessibilityNodeInfo.ACTION_CLICK)){
+                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }else{
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                        v.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                    }
+                },135)
+                return
+            }
+        }
+        v.performHapticFeedback(HapticFeedbackConstants.REJECT)
+    }
+    private inner class Guide:View(this@Edges){
+        private val d=resources.displayMetrics.density
+        private val fill=Paint(Paint.ANTI_ALIAS_FLAG)
+        private val border=Paint(Paint.ANTI_ALIAS_FLAG).apply{style=Paint.Style.STROKE;strokeWidth=1.2f*d}
+        private val labelPaint=Paint(Paint.ANTI_ALIAS_FLAG).apply{textAlign=Paint.Align.CENTER;textSize=13f*d;typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL)}
+        private var lift=0f
+        private var drift=0f
+        private var ready=false
+        private var swapMode=false
+        private var cardTitle=""
+        private var cardIcon:Drawable?=null
+        private var anim:ValueAnimator?=null
+        init{importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO;alpha=0f}
+        fun moveVertical(x:Float,y:Float,armed:Boolean,title:String,icon:Drawable?){
+            anim?.cancel();animate().cancel()
+            swapMode=false
+            lift=y.coerceIn(0f,210f)*d
+            drift=x.coerceIn(-90f,90f)*d
+            ready=armed;cardTitle=title;cardIcon=icon
+            alpha=1f;invalidate()
+        }
+        fun moveHorizontal(x:Float,armed:Boolean,title:String,icon:Drawable?){
+            anim?.cancel();animate().cancel()
+            swapMode=true
+            lift=0f
+            drift=x.coerceIn(-120f,120f)*d
+            ready=armed;cardTitle=title;cardIcon=icon
+            alpha=1f;invalidate()
+        }
+        fun dismiss(flingUp:Boolean=false){
+            anim?.cancel()
+            val startLift=lift
+            val startAlpha=alpha
+            if(startAlpha<=0.01f){alpha=0f;return}
+            anim=ValueAnimator.ofFloat(0f,1f).apply{
+                duration=if(flingUp)180L else 140L
+                interpolator=DecelerateInterpolator(2f)
+                addUpdateListener{va->
+                    val f=va.animatedValue as Float
+                    if(flingUp)lift=startLift+70f*d*f
+                    else lift=startLift*(1f-f*0.35f)
+                    alpha=startAlpha*(1f-f)
+                    invalidate()
+                }
+                start()
+            }
+        }
+        override fun onDraw(c:Canvas){
+            if(swapMode){
+                val t=(abs(drift)/(72f*d)).coerceIn(0f,1f)
+                if(t<=0.05f)return
+                val cx=width/2f+drift*0.55f
+                val cy=height-48f*d
+                val w=(74f+26f*t)*d
+                val h=24f*d
+                fill.color=0xeb141d26.toInt()
+                c.drawRoundRect(cx-w,cy-h,cx+w,cy+h,h,h,fill)
+                border.color=if(ready)0xccffab75.toInt() else 0x55ffefda.toInt()
+                c.drawRoundRect(cx-w,cy-h,cx+w,cy+h,h,h,border)
+                var textX=cx
+                cardIcon?.let{ic->
+                    val sz=(24f*d).toInt()
+                    val ix=(cx-w+14f*d).toInt()
+                    val iy=(cy-sz/2f).toInt()
+                    ic.setBounds(ix,iy,ix+sz,iy+sz)
+                    ic.draw(c)
+                    textX=cx+12f*d
+                }
+                labelPaint.color=if(ready)0xffffab75.toInt() else 0xffffefda.toInt()
+                val txt=if(cardTitle.isNotEmpty())cardTitle.take(14) else if(drift>0)"Previous" else "Next"
+                c.drawText(txt,textX,cy+4.5f*d,labelPaint)
+                return
+            }
+            val cx=width/2f+drift*0.42f
+            val t=(lift/(130f*d)).coerceIn(0f,1f)
+            if(t<=0.03f)return
+            val cardW=(34f+34f*t)*d
+            val cardH=(62f+62f*t)*d
+            val bottom=height-18f*d-lift*0.72f
+            if(ready){
+                // Subtle Recents twin-card silhouette behind active card
+                fill.color=0x88141d26.toInt()
+                c.drawRoundRect(cx-cardW*1.48f,bottom-cardH*0.88f,cx-cardW*0.58f,bottom-cardH*0.12f,14f*d,14f*d,fill)
+                c.drawRoundRect(cx+cardW*0.58f,bottom-cardH*0.88f,cx+cardW*1.48f,bottom-cardH*0.12f,14f*d,14f*d,fill)
+            }
+            fill.color=0xee16202a.toInt()
+            c.drawRoundRect(cx-cardW,bottom-cardH,cx+cardW,bottom,16f*d,16f*d,fill)
+            border.color=if(ready)0xeeffab75.toInt() else 0x66ffefda.toInt()
+            c.drawRoundRect(cx-cardW,bottom-cardH,cx+cardW,bottom,16f*d,16f*d,border)
+            cardIcon?.let{ic->
+                val sz=((22f+14f*t)*d).toInt()
+                val ix=(cx-sz/2f).toInt()
+                val iy=(bottom-cardH*0.64f-sz/2f).toInt()
+                ic.setBounds(ix,iy,ix+sz,iy+sz)
+                ic.draw(c)
+            }
+            if(t>0.28f){
+                labelPaint.color=if(ready)0xffffab75.toInt() else 0xffffefda.toInt()
+                c.drawText(if(ready)"Recents" else "Home",cx,bottom-18f*d,labelPaint)
+            }
+            fill.color=if(ready)0xffffab75.toInt() else 0xccffefda.toInt()
+            c.drawRoundRect(cx-18f*d,bottom-8f*d,cx+18f*d,bottom-5f*d,2f*d,2f*d,fill)
+        }
+    }
+    private inner class SideGuide(private val side:Int):View(this@Edges){
+        private val d=resources.displayMetrics.density
+        private val fill=Paint(Paint.ANTI_ALIAS_FLAG)
+        private val stroke=Paint(Paint.ANTI_ALIAS_FLAG).apply{
+            style=Paint.Style.STROKE;strokeWidth=2.4f*d;strokeCap=Paint.Cap.ROUND;strokeJoin=Paint.Join.ROUND
+        }
+        private val wave=Path()
+        private val arrow=Path()
+        private var pull=0f
+        private var cy=0f
+        private var ready=false
+        private var snap:ValueAnimator?=null
+        init{importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO;alpha=0f}
+        fun move(p:Float,rawY:Float,armed:Boolean){
+            snap?.cancel();animate().cancel()
+            pull=p.coerceIn(0f,92f)
+            cy=rawY
+            ready=armed;alpha=1f;invalidate()
+        }
+        fun hide(){
+            snap?.cancel()
+            val start=pull
+            if(start<=0.5f){alpha=0f;return}
+            snap=ValueAnimator.ofFloat(start,0f).apply{
+                duration=150L
+                interpolator=DecelerateInterpolator(2.2f)
+                addUpdateListener{va->
+                    pull=va.animatedValue as Float
+                    alpha=(pull/start).coerceIn(0f,1f)
+                    invalidate()
+                }
+                start()
+            }
+        }
+        override fun onDraw(c:Canvas){
+            val t=(pull/60f).coerceIn(0f,1f)
+            if(t<=0.02f)return
+            val y=cy.coerceIn(76*d,height-76*d)
+            val peak=(12f+28f*t)*d
+            val span=(58f+22f*t)*d
+            wave.reset()
+            if(side<0){
+                wave.moveTo(0f,y-span)
+                wave.cubicTo(0f,y-span*0.48f,peak,y-span*0.36f,peak,y)
+                wave.cubicTo(peak,y+span*0.36f,0f,y+span*0.48f,0f,y+span)
+                wave.close()
+            }else{
+                val w=width.toFloat()
+                wave.moveTo(w,y-span)
+                wave.cubicTo(w,y-span*0.48f,w-peak,y-span*0.36f,w-peak,y)
+                wave.cubicTo(w-peak,y+span*0.36f,w,y+span*0.48f,w,y+span)
+                wave.close()
+            }
+            fill.color=0xeb141d26.toInt()
+            c.drawPath(wave,fill)
+            stroke.color=if(ready)0xffffab75.toInt() else 0xffffefda.toInt()
+            val cx=if(side<0) peak*0.48f else width-peak*0.48f
+            val s=(4.2f+2.6f*t)*d
+            arrow.reset()
+            // Left edge = Back (<), Right edge = Forward (>)
+            if(side<0){
+                arrow.moveTo(cx+s*0.45f,y-s)
+                arrow.lineTo(cx-s*0.55f,y)
+                arrow.lineTo(cx+s*0.45f,y+s)
+            }else{
+                arrow.moveTo(cx-s*0.45f,y-s)
+                arrow.lineTo(cx+s*0.55f,y)
+                arrow.lineTo(cx-s*0.45f,y+s)
+            }
+            c.drawPath(arrow,stroke)
+        }
+    }
+    private var guide:Guide?=null
+    private var leftGuide:SideGuide?=null
+    private var rightGuide:SideGuide?=null
+    override fun onInterrupt(){timer.removeCallbacksAndMessages(null);guide?.dismiss();leftGuide?.hide();rightGuide?.hide()}
+    override fun onServiceConnected(){
+        runCatching{
+            android.provider.Settings.Global.putInt(contentResolver,"force_fsg_nav_bar",1)
+            android.provider.Settings.Global.putInt(contentResolver,"hide_gesture_line",1)
+        }
+        seedRecentApps()
+        setup()
+    }
+    override fun onConfigurationChanged(newConfig:Configuration){
+        super.onConfigurationChanged(newConfig)
+        if(strips.isNotEmpty())setup()
+    }
+    private fun release(){
+        onInterrupt()
+        strips.forEach{runCatching{windows.removeViewImmediate(it)}};strips.clear();guide=null;leftGuide=null;rightGuide=null
+    }
+    override fun onDestroy(){release();super.onDestroy()}
+    private fun setup(){
+        release()
+        try{
+            val d=resources.displayMetrics.density
+            val edgeH=((resources.displayMetrics.heightPixels/d)*0.72f).toInt().coerceIn(360,680)
+            add(Gravity.LEFT or Gravity.BOTTOM,16,edgeH,-1,36)
+            add(Gravity.RIGHT or Gravity.BOTTOM,16,edgeH,1,36)
+            add(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,246,14,0,0)
+            val g=Guide()
+            val params=WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT,(d*340).toInt(),
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,PixelFormat.TRANSLUCENT)
+            params.gravity=Gravity.BOTTOM;params.setTitle("Vista guide")
+            windows.addView(g,params);strips.add(g);guide=g
+            leftGuide=addSideGuide(Gravity.LEFT,-1,d)
+            rightGuide=addSideGuide(Gravity.RIGHT,1,d)
+        }catch(e:RuntimeException){
+            release()
+            Toast.makeText(this,"Edge gestures unavailable",Toast.LENGTH_LONG).show()
+            disableSelf()
+        }
+    }
+    private fun addSideGuide(edge:Int,side:Int,d:Float):SideGuide{
+        val sg=SideGuide(side)
+        val lp=WindowManager.LayoutParams((d*64).toInt(),WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,PixelFormat.TRANSLUCENT)
+        lp.gravity=edge;lp.setTitle("Vista back")
+        windows.addView(sg,lp);strips.add(sg)
+        return sg
+    }
+    private fun add(edge:Int,w:Int,h:Int,side:Int,yOff:Int){
+        val density=resources.displayMetrics.density
+        val lp=WindowManager.LayoutParams((density*w).toInt(),(density*h).toInt(),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT)
+        lp.gravity=edge
+        lp.y=(density*yOff).toInt()
+        lp.setTitle("Vista swipe")
+        val v=View(this)
+        v.importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        var x=0f;var y=0f;var armed=false;var fired=false
+        var cachedTitle="";var cachedIcon:Drawable?=null
+        var swapStep=0;var swapTitle="";var swapIcon:Drawable?=null
+        fun fire(action:Int){
+            if(!fired&&!getSystemService(KeyguardManager::class.java).isKeyguardLocked){
+                fired=true
+                if(performGlobalAction(action))v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+        }
+        var vertical=false
+        var lastUp=0f;var lastDx=0f
+        val hold=Runnable{
+            if(vertical&&!fired&&!locked()){
+                armed=true;guide?.moveVertical(lastDx,lastUp,true,cachedTitle,cachedIcon)
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+        }
+        v.setOnTouchListener{_,e->
+            val dx=(e.rawX-x)/density;val up=(y-e.rawY)/density
+            val sg=if(side<0)leftGuide else rightGuide
+            when(e.actionMasked){
+                MotionEvent.ACTION_DOWN->{
+                    timer.removeCallbacks(hold);x=e.rawX;y=e.rawY;vertical=false;armed=false;fired=false;swapStep=0
+                    if(side==0){
+                        if(apps.size<3)seedRecentApps()
+                        syncCursor()
+                        val fg=rootInActiveWindow?.packageName?.toString()?:activePkg
+                        val (t,ic)=appInfo(fg)
+                        cachedTitle=t;cachedIcon=ic
+                    }
+                }
+                MotionEvent.ACTION_MOVE->if(side==0){
+                    lastUp=up;lastDx=dx
+                    val isVert=up>24&&up>=abs(dx)*0.9f
+                    if(isVert){
+                        val next=up>38
+                        if(next&&!vertical)timer.postDelayed(hold,280)
+                        if(!next){timer.removeCallbacks(hold);armed=false}
+                        vertical=next
+                        if(!locked()&&!fired)guide?.moveVertical(dx,up,armed,cachedTitle,cachedIcon)
+                    }else if(!locked()&&!fired&&abs(dx)>14){
+                        timer.removeCallbacks(hold);vertical=false
+                        val step=if(dx>0)1 else -1
+                        if(step!=swapStep){
+                            swapStep=step
+                            val (t,ic)=appInfo(peekApp(step))
+                            swapTitle=t;swapIcon=ic
+                        }
+                        val nextArmed=abs(dx)>52
+                        if(nextArmed&&!armed)v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        armed=nextArmed
+                        guide?.moveHorizontal(dx,armed,swapTitle,swapIcon)
+                    }
+                }else if(!locked()&&!fired){
+                    val pull=-side*dx
+                    if(pull>6f&&pull>abs(up)*0.75f){
+                        val nextArmed=if(armed)pull>=22f else pull>=32f
+                        if(nextArmed&&!armed)v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        armed=nextArmed
+                        sg?.move(pull,e.rawY,armed)
+                    }else if(pull<=6f){
+                        armed=false;sg?.hide()
+                    }
+                }
+                MotionEvent.ACTION_UP->{
+                    timer.removeCallbacks(hold)
+                    if(side==0){
+                        if(up>38&&up>abs(dx)){
+                            guide?.dismiss(flingUp=!armed)
+                            fire(if(armed)GLOBAL_ACTION_RECENTS else GLOBAL_ACTION_HOME)
+                        }else if(!fired&&!locked()&&abs(dx)>52&&abs(dx)>abs(up)){
+                            guide?.dismiss(flingUp=false)
+                            if(switchApp(if(dx>0)1 else -1))v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            else v.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                        }else{
+                            guide?.dismiss(flingUp=false)
+                        }
+                    }else{
+                        sg?.hide()
+                        val pull=-side*dx
+                        if(armed&&pull>=22f&&pull>abs(up)*0.65f){
+                            if(side<0)fire(GLOBAL_ACTION_BACK)
+                            else performForward(v)
+                        }
+                    }
+                    armed=false
+                }
+                MotionEvent.ACTION_CANCEL,MotionEvent.ACTION_POINTER_DOWN->{
+                    timer.removeCallbacks(hold);armed=false;fired=true
+                    if(side==0)guide?.dismiss(flingUp=false) else sg?.hide()
+                }
+            }
+            true
+        }
+        windows.addView(v,lp);strips.add(v)
+    }
+}
