@@ -351,7 +351,7 @@ class Home:ComponentActivity(){
         val barCorner by animateDpAsState(if(trimmed.isNotEmpty())20.dp else 28.dp,spring(dampingRatio=.8f,stiffness=450f),label="barCorner")
         Box(M.fillMaxSize().systemBarsPadding().imePadding()){
             Column(M.fillMaxSize()){
-                LazyColumn(M.weight(1f).fillMaxWidth(),state=list,contentPadding=PaddingValues(horizontal=pad.dp,vertical=10.dp)){
+                LazyColumn(M.weight(1f).fillMaxWidth(),state=list,userScrollEnabled=editingWidget<=0,contentPadding=PaddingValues(horizontal=pad.dp,vertical=10.dp)){
                 item{
                     Column(M.fillMaxWidth().combinedClickable(onClick={},onLongClick={pane="settings"})
                         .padding(top=(tall*(if(board).012f else .054f)).dp,bottom=if(board)0.dp else 17.dp,start=if(board)6.dp else 0.dp)){
@@ -877,11 +877,16 @@ class Home:ComponentActivity(){
         val defaultH=when(info.provider.className){mail->150;tasks->112;agenda->124;else->176}
         var hDp by remember(id,widgetVersion){mutableFloatStateOf(prefs.getInt("h$id",defaultH).toFloat().coerceIn(84f,440f))}
         val span=remember(id,panelKey,widgetVersion){panelSpan(panelKey,id)}
+        var sideDragDp by remember(id,span){mutableFloatStateOf(0f)}
         val hInt=hDp.roundToInt()
         Column(M.fillMaxWidth()){
             if(isEditing){
                 Row(M.fillMaxWidth().padding(bottom=6.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xe0111a22)).border(.8.dp,amber.copy(.5f),RoundedCornerShape(14.dp)).padding(horizontal=6.dp,vertical=2.dp),verticalAlignment=Alignment.CenterVertically){
-                    Text(if(span==1)"Half · ${hInt}dp" else "Full · ${hInt}dp",M.weight(1f).padding(start=6.dp),fontFamily=human,fontSize=12.sp,fontWeight=FontWeight.SemiBold,color=amber,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    Text(if(span==1)"Half · ${hInt}dp" else "Full · ${hInt}dp",M.weight(1f).clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled=board){
+                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                            setPanelSpan(panelKey,id,if(span==1)2 else 1)
+                        }.padding(horizontal=6.dp,vertical=4.dp),fontFamily=human,fontSize=12.sp,fontWeight=FontWeight.SemiBold,color=amber,maxLines=1,overflow=TextOverflow.Ellipsis)
                     if(board&&panelKey.isNotEmpty()){
                         IconButton({movePanel(panelKey,-1)},M.size(32.dp)){Icon(Icons.Rounded.KeyboardArrowUp,"Move up",M.size(18.dp),tint=linen)}
                         IconButton({movePanel(panelKey,1)},M.size(32.dp)){Icon(Icons.Rounded.KeyboardArrowDown,"Move down",M.size(18.dp),tint=linen)}
@@ -903,69 +908,73 @@ class Home:ComponentActivity(){
                 })
                 if(isEditing){
                     val frameShape=RoundedCornerShape(18.dp)
-                    // Translucent Lawnchair-style resize frame over the widget
-                    Box(M.fillMaxSize().clip(frameShape).background(amber.copy(.09f)).border(2.dp,amber,frameShape)
+                    val shrinkFrac=(abs(sideDragDp)/160f).coerceIn(0f,.28f)
+                    val padEnd=if(sideDragDp<0f)(abs(sideDragDp)*.55f).coerceAtMost(48f).dp else 0.dp
+                    val padStart=if(sideDragDp>0f)(sideDragDp*.55f).coerceAtMost(48f).dp else 0.dp
+                    // Translucent Lawnchair-style resize frame over the widget (tracks horizontal pull live)
+                    Box(M.fillMaxSize().padding(start=padStart,end=padEnd).clip(frameShape).background(amber.copy(.09f+shrinkFrac*.18f)).border(2.dp,amber,frameShape)
                         .clickable(indication=null,interactionSource=remember{androidx.compose.foundation.interaction.MutableInteractionSource()}){editingWidget=-1;editingKey=""})
-                    // Bottom drag handle — drag down/up to expand/contract height live
-                    Box(M.align(Alignment.BottomCenter).fillMaxWidth(.65f).height(34.dp)
+                    // Bottom drag handle — moves the bottom edge 1:1 with your finger
+                    Box(M.align(Alignment.BottomCenter).fillMaxWidth(.62f).height(44.dp)
                         .pointerInput(id){
-                            detectVerticalDragGestures(
+                            detectDragGestures(
                                 onDragEnd={prefs.edit().putInt("h$id",hDp.roundToInt()).apply();widgetVersion++},
                                 onDragCancel={prefs.edit().putInt("h$id",hDp.roundToInt()).apply();widgetVersion++}
                             ){change,dragAmount->
                                 change.consume()
-                                hDp=(hDp+dragAmount/density.density).coerceIn(84f,440f)
+                                hDp=(hDp+dragAmount.y/density.density).coerceIn(84f,440f)
                             }
                         },contentAlignment=Alignment.BottomCenter){
-                        Box(M.padding(bottom=4.dp).width(44.dp).height(6.dp).clip(CircleShape).background(amber).border(1.dp,ink,CircleShape))
-                    }
-                    // Top drag handle — drag up/down to expand/contract height live
-                    Box(M.align(Alignment.TopCenter).fillMaxWidth(.65f).height(30.dp)
-                        .pointerInput(id){
-                            detectVerticalDragGestures(
-                                onDragEnd={prefs.edit().putInt("h$id",hDp.roundToInt()).apply();widgetVersion++},
-                                onDragCancel={prefs.edit().putInt("h$id",hDp.roundToInt()).apply();widgetVersion++}
-                            ){change,dragAmount->
-                                change.consume()
-                                hDp=(hDp-dragAmount/density.density).coerceIn(84f,440f)
-                            }
-                        },contentAlignment=Alignment.TopCenter){
-                        Box(M.padding(top=4.dp).width(44.dp).height(6.dp).clip(CircleShape).background(amber).border(1.dp,ink,CircleShape))
+                        Box(M.padding(bottom=5.dp).width(48.dp).height(6.dp).clip(CircleShape).background(amber).border(1.dp,ink,CircleShape))
                     }
                     if(board){
-                        // Right drag handle — drag left to shrink to Half width, drag right to expand to Full width
-                        Box(M.align(Alignment.CenterEnd).width(34.dp).fillMaxHeight(.65f)
+                        // Right side handle — inset clear of the system edge-swipe zone; drag left=Half, drag right=Full
+                        Box(M.align(Alignment.CenterEnd).padding(end=6.dp).width(54.dp).fillMaxHeight(.62f)
                             .pointerInput(id,span){
                                 var acc=0f;var snapped=false
-                                detectHorizontalDragGestures(onDragEnd={acc=0f;snapped=false},onDragCancel={acc=0f;snapped=false}){change,dragAmount->
-                                    change.consume();acc+=dragAmount/density.density
-                                    if(!snapped&&span==2&&acc<-36f){
-                                        snapped=true;haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                detectDragGestures(
+                                    onDragEnd={acc=0f;snapped=false;sideDragDp=0f},
+                                    onDragCancel={acc=0f;snapped=false;sideDragDp=0f}
+                                ){change,dragAmount->
+                                    change.consume()
+                                    acc+=dragAmount.x/density.density
+                                    sideDragDp=acc.coerceIn(-80f,80f)
+                                    if(!snapped&&span==2&&acc<-24f){
+                                        snapped=true;sideDragDp=0f
+                                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                                         setPanelSpan(panelKey,id,1)
-                                    }else if(!snapped&&span==1&&acc>36f){
-                                        snapped=true;haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                    }else if(!snapped&&span==1&&acc>24f){
+                                        snapped=true;sideDragDp=0f
+                                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                                         setPanelSpan(panelKey,id,2)
                                     }
                                 }
                             },contentAlignment=Alignment.CenterEnd){
-                            Box(M.padding(end=4.dp).width(6.dp).height(44.dp).clip(CircleShape).background(amber).border(1.dp,ink,CircleShape))
+                            Box(M.padding(end=4.dp).width(7.dp).height(48.dp).clip(CircleShape).background(amber).border(1.dp,ink,CircleShape))
                         }
-                        // Left drag handle — drag right to shrink to Half width, drag left to expand to Full width
-                        Box(M.align(Alignment.CenterStart).width(34.dp).fillMaxHeight(.65f)
+                        // Left side handle — inset clear of the system edge-swipe zone; drag right=Half, drag left=Full
+                        Box(M.align(Alignment.CenterStart).padding(start=6.dp).width(54.dp).fillMaxHeight(.62f)
                             .pointerInput(id,span){
                                 var acc=0f;var snapped=false
-                                detectHorizontalDragGestures(onDragEnd={acc=0f;snapped=false},onDragCancel={acc=0f;snapped=false}){change,dragAmount->
-                                    change.consume();acc+=dragAmount/density.density
-                                    if(!snapped&&span==2&&acc>36f){
-                                        snapped=true;haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                detectDragGestures(
+                                    onDragEnd={acc=0f;snapped=false;sideDragDp=0f},
+                                    onDragCancel={acc=0f;snapped=false;sideDragDp=0f}
+                                ){change,dragAmount->
+                                    change.consume()
+                                    acc+=dragAmount.x/density.density
+                                    sideDragDp=acc.coerceIn(-80f,80f)
+                                    if(!snapped&&span==2&&acc>24f){
+                                        snapped=true;sideDragDp=0f
+                                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                                         setPanelSpan(panelKey,id,1)
-                                    }else if(!snapped&&span==1&&acc<-36f){
-                                        snapped=true;haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                    }else if(!snapped&&span==1&&acc<-24f){
+                                        snapped=true;sideDragDp=0f
+                                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                                         setPanelSpan(panelKey,id,2)
                                     }
                                 }
                             },contentAlignment=Alignment.CenterStart){
-                            Box(M.padding(start=4.dp).width(6.dp).height(44.dp).clip(CircleShape).background(amber).border(1.dp,ink,CircleShape))
+                            Box(M.padding(start=4.dp).width(7.dp).height(48.dp).clip(CircleShape).background(amber).border(1.dp,ink,CircleShape))
                         }
                     }
                 }

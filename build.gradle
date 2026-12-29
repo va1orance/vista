@@ -8,7 +8,7 @@ android {
  compileSdk 36
  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
  kotlinOptions { jvmTarget='17' }
- defaultConfig { applicationId 'app.valorance.vista.preview'; minSdk 30; targetSdk 36; versionCode 23; versionName '1.0' }
+ defaultConfig { applicationId 'app.valorance.vista.preview'; minSdk 30; targetSdk 36; versionCode 24; versionName '1.0.1' }
  buildFeatures { compose true }
  signingConfigs {
   local { storeFile file('preview.p12'); storePassword file('.preview-pass').text.trim(); keyAlias 'vista'; keyPassword storePassword }
