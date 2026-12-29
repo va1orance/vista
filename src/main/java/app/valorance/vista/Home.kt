@@ -172,7 +172,7 @@ class Home:ComponentActivity(){
     override fun onStart(){super.onStart();host.startListening();widgets=host.appWidgetIds.filter{prefs.contains("w$it")}}
     override fun onResume(){
         super.onResume()
-        runCatching{
+        if(BuildConfig.HAS_EDGES)runCatching{
             if(Settings.Global.getInt(contentResolver,"force_fsg_nav_bar",0)!=1)Settings.Global.putInt(contentResolver,"force_fsg_nav_bar",1)
             if(Settings.Global.getInt(contentResolver,"hide_gesture_line",0)!=1)Settings.Global.putInt(contentResolver,"hide_gesture_line",1)
         }
@@ -203,8 +203,9 @@ class Home:ComponentActivity(){
         var playing by remember{mutableStateOf(false)}
         DisposableEffect(revision,reset){
             val current=if(Pulse.active==null)null else runCatching{
-                service.getActiveSessions(component).filter{it.packageName=="com.spotify.music"}
-                    .maxByOrNull{if(it.playbackState?.state==PlaybackState.STATE_PLAYING)1 else 0}
+                service.getActiveSessions(component)
+                    .filter{it.metadata?.description?.title?.toString()?.isNotBlank()==true}
+                    .maxByOrNull{when(it.playbackState?.state){PlaybackState.STATE_PLAYING->2;PlaybackState.STATE_PAUSED->1;else->0}}
             }.getOrNull()
             session=current
             fun read(){
@@ -222,7 +223,7 @@ class Home:ComponentActivity(){
             onDispose{current?.unregisterCallback(callback)}
         }
         val active=session
-        if(active!=null&&song.isNotEmpty()&&prefs.getBoolean("preview.com.spotify.music",false)){
+        if(active!=null&&song.isNotEmpty()){
             Row(M.fillMaxWidth().padding(vertical=9.dp),verticalAlignment=Alignment.CenterVertically){
                 val art=active.metadata?.description?.iconBitmap
                 if(art!=null)Image(art.asImageBitmap(),null,M.size(54.dp).clip(RoundedCornerShape(13.dp)))
@@ -494,9 +495,10 @@ class Home:ComponentActivity(){
                         ListItem(headlineContent={Text("Themed icons")},trailingContent={Switch(tint,{tint=it;prefs.edit().putBoolean("tint",it).apply()})})
                         ListItem(headlineContent={Text("Blend widget backgrounds")},supportingContent={Text("Show your background behind mail, tasks and agenda")},trailingContent={Switch(blended,{blended=it;prefs.edit().putBoolean("blend",it).apply()})})
                         ListItem(headlineContent={Text("Hold to edit widgets")},supportingContent={Text("Long-press any widget to resize, pair side by side, or reorder")},trailingContent={Switch(holdToEdit,{holdToEdit=it;prefs.edit().putBoolean("holdEdit",it).apply()})})
-                        Action("Edge gestures",Icons.Rounded.Swipe){pane="edges"}
+                        if(BuildConfig.HAS_EDGES)Action("Edge gestures",Icons.Rounded.Swipe){pane="edges"}
                         Action("Widgets",Icons.Rounded.Add){pane="widgets"}
                         Action("Notification previews",Icons.Rounded.Notifications){pane="access"}
+                        Action("Privacy & Licenses",Icons.Rounded.Policy){pane="privacy"}
                         Action("Default launcher",Icons.Rounded.Home){pane="";launch(Intent(Settings.ACTION_HOME_SETTINGS))}
                     }
                     "background"->{
@@ -567,15 +569,35 @@ class Home:ComponentActivity(){
                             prefs.edit().putBoolean("autoColor",false).putInt("manualColor",manualColor).apply()
                         })
                     }
-                    "edges"->{
+                    "edges"->if(BuildConfig.HAS_EDGES){
                         Text("Edge gestures",M.padding(16.dp),style=MaterialTheme.typography.headlineSmall)
-                        Text("In Accessibility, select Vista edge gestures. Swipe inward from the left edge for Back, and from the right edge for Forward (in browsers) or next app. Swipe up from the bottom center for Home, drag slowly and release for Recents, or swipe horizontally along the bottom to swap recent apps.",M.padding(16.dp))
+                        Text("In Accessibility, select Vista edge gestures. Vista draws narrow edge touch strips for navigation, keeps up to 12 recent app package names in memory, and inspects browser toolbar buttons on-device solely to trigger Forward navigation. Nothing is stored or transmitted.",M.padding(16.dp))
                         Action("Open Accessibility",Icons.Rounded.Settings){pane="";launch(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))}
                     }
                     "access"->{
                         Text("Notification access",M.padding(16.dp),style=MaterialTheme.typography.headlineSmall)
-                        Text("Android lets Vista read notifications across apps. Favorites show counts. Hold a favorite to enable text for that app. Nothing is saved or uploaded.",M.padding(16.dp))
-                        Action("Android notification settings",Icons.Rounded.Settings){pane="";launch(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))}
+                        Text("This optional permission lets Vista read active notification counts, opted-in notification snippets, and active media playback controls on-device. Vista has no internet permission — nothing is saved to disk or transmitted.\n\nDo you consent to granting Android Notification Access to Valorance Vista?",M.padding(horizontal=16.dp,vertical=8.dp))
+                        Row(M.fillMaxWidth().padding(horizontal=16.dp,vertical=10.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                            OutlinedButton({pane=""},M.weight(1f)){Text("Not now")}
+                            Button({pane="";launch(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))},M.weight(1f)){Text("I agree")}
+                        }
+                    }
+                    "privacy"->{
+                        val dmLicense=remember{runCatching{assets.open("licenses/dmserifdisplay.txt").bufferedReader().use{it.readText()}}.getOrDefault("SIL Open Font License 1.1")}
+                        val manropeLicense=remember{runCatching{assets.open("licenses/manrope.txt").bufferedReader().use{it.readText()}}.getOrDefault("SIL Open Font License 1.1")}
+                        var showDm by remember{mutableStateOf(false)}
+                        var showManrope by remember{mutableStateOf(false)}
+                        Text("Privacy & Licenses",M.padding(16.dp),style=MaterialTheme.typography.headlineSmall)
+                        Text("Valorance Vista runs 100% offline with zero internet permission. Widget contents belong to their respective apps and are never stored or transmitted by Vista.",M.padding(horizontal=16.dp,vertical=4.dp))
+                        Action("Privacy Policy (valorance.net/legal/privacy)",Icons.Rounded.OpenInNew){
+                            pane="";launch(Intent(Intent.ACTION_VIEW,Uri.parse("https://valorance.net/legal/privacy")))
+                        }
+                        HorizontalDivider(M.padding(horizontal=16.dp,vertical=8.dp))
+                        Text("Bundled Font Licenses",M.padding(horizontal=16.dp,vertical=4.dp),style=MaterialTheme.typography.titleMedium)
+                        Action(if(showDm)"Hide DM Serif Display license" else "DM Serif Display (OFL 1.1)",Icons.Rounded.Description){showDm=!showDm}
+                        if(showDm)Text(dmLicense,M.padding(horizontal=16.dp,vertical=6.dp),style=MaterialTheme.typography.bodySmall)
+                        Action(if(showManrope)"Hide Manrope license" else "Manrope (OFL 1.1)",Icons.Rounded.Description){showManrope=!showManrope}
+                        if(showManrope)Text(manropeLicense,M.padding(horizontal=16.dp,vertical=6.dp),style=MaterialTheme.typography.bodySmall)
                     }
                     "widgets"->{
                         Text("Widgets",M.padding(16.dp),style=MaterialTheme.typography.headlineSmall)

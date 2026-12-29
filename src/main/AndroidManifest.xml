@@ -1,11 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
-<uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"/>
-<uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
 <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
-<application android:label="Vista Preview" android:icon="@drawable/vista" android:allowBackup="false" android:theme="@style/Vista">
+<application android:label="@string/app_name" android:icon="@drawable/vista" android:allowBackup="false" android:theme="@style/Vista">
 <service android:name="app.valorance.vista.Pulse" android:exported="false" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" android:label="Vista previews"><intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter></service>
-<service android:name="app.valorance.vista.Edges" android:exported="true" android:label="Vista edge gestures" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"><intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter><meta-data android:name="android.accessibilityservice" android:resource="@xml/edges"/></service>
 <activity android:name="app.valorance.vista.Home" android:exported="true" android:launchMode="singleTask" android:stateNotNeeded="true" android:excludeFromRecents="true" android:windowSoftInputMode="adjustResize">
 <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/><category android:name="android.intent.category.DEFAULT"/></intent-filter>
 <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>

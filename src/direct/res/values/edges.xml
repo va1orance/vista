@@ -1,0 +1,1 @@
+<resources><string name="edge_description">Vista draws narrow edge touch strips for navigation, keeps up to 12 recent app package names in memory, and inspects browser toolbar buttons on-device solely to trigger Forward navigation. Nothing is stored or transmitted.</string></resources>
