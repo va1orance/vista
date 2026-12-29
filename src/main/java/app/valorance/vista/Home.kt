@@ -1,6 +1,7 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 package app.valorance.vista
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.*
 import android.appwidget.*
 import android.content.*
@@ -13,6 +14,7 @@ import android.os.*
 import android.media.session.MediaSessionManager
 import android.media.session.MediaController
 import android.media.session.PlaybackState
+import android.view.accessibility.AccessibilityManager
 import androidx.compose.ui.semantics.*
 import android.provider.Settings
 import android.widget.Toast
@@ -169,13 +171,49 @@ class Home:ComponentActivity(){
             }
         }
     }
+    private fun isEdgesActive():Boolean{
+        val am=getSystemService(AccessibilityManager::class.java)
+        val bound=runCatching{
+            am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                ?.any{it.resolveInfo?.serviceInfo?.packageName==packageName}==true
+        }.getOrDefault(false)
+        if(bound)return true
+        val enabled=runCatching{
+            Settings.Secure.getString(contentResolver,Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        }.getOrNull().orEmpty()
+        val full="$packageName/app.valorance.vista.Edges"
+        val short="$packageName/.Edges"
+        return enabled.split(':').any{it.equals(full,true)||it.equals(short,true)}
+    }
+    private fun ensureEdgesEnabled(force:Boolean=false):Boolean{
+        if(isEdgesActive())return true
+        if(!force&&!prefs.getBoolean("edgesWanted",true))return false
+        val full="$packageName/app.valorance.vista.Edges"
+        val short="$packageName/.Edges"
+        return runCatching{
+            val cur=Settings.Secure.getString(contentResolver,Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+            val items=cur.split(':').filter{it.isNotBlank()}.toMutableList()
+            if(items.none{it.equals(full,true)||it.equals(short,true)})items.add(full)
+            Settings.Secure.putString(contentResolver,Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,items.joinToString(":"))
+            Settings.Secure.putInt(contentResolver,Settings.Secure.ACCESSIBILITY_ENABLED,1)
+            true
+        }.getOrDefault(false)
+    }
+    private fun syncNavBar(){
+        if(!BuildConfig.HAS_EDGES)return
+        runCatching{
+            val active=ensureEdgesEnabled()
+            val wantHidden=if(active)1 else 0
+            if(Settings.Global.getInt(contentResolver,"force_fsg_nav_bar",0)!=wantHidden)
+                Settings.Global.putInt(contentResolver,"force_fsg_nav_bar",wantHidden)
+            if(wantHidden==1&&Settings.Global.getInt(contentResolver,"hide_gesture_line",0)!=1)
+                Settings.Global.putInt(contentResolver,"hide_gesture_line",1)
+        }
+    }
     override fun onStart(){super.onStart();host.startListening();widgets=host.appWidgetIds.filter{prefs.contains("w$it")}}
     override fun onResume(){
         super.onResume()
-        if(BuildConfig.HAS_EDGES)runCatching{
-            if(Settings.Global.getInt(contentResolver,"force_fsg_nav_bar",0)!=1)Settings.Global.putInt(contentResolver,"force_fsg_nav_bar",1)
-            if(Settings.Global.getInt(contentResolver,"hide_gesture_line",0)!=1)Settings.Global.putInt(contentResolver,"hide_gesture_line",1)
-        }
+        syncNavBar()
         Pulse.changed=Runnable{updateNotices()};updateNotices()
     }
     override fun onPause(){Pulse.changed=null;super.onPause()}
@@ -570,9 +608,27 @@ class Home:ComponentActivity(){
                         })
                     }
                     "edges"->if(BuildConfig.HAS_EDGES){
+                        val active=isEdgesActive()
                         Text("Edge gestures",M.padding(16.dp),style=MaterialTheme.typography.headlineSmall)
+                        Text(if(active)"Status: Active" else "Status: Inactive — system navigation bar will stay visible until enabled.",M.padding(horizontal=16.dp),style=MaterialTheme.typography.labelLarge,color=if(active)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
                         Text("In Accessibility, select Vista edge gestures. Vista draws narrow edge touch strips for navigation, keeps up to 12 recent app package names in memory, and inspects browser toolbar buttons on-device solely to trigger Forward navigation. Nothing is stored or transmitted.",M.padding(16.dp))
+                        if(!active)Action("Re-enable edge gestures",Icons.Rounded.Refresh){
+                            prefs.edit().putBoolean("edgesWanted",true).apply()
+                            if(ensureEdgesEnabled(force=true)){
+                                syncNavBar()
+                                Toast.makeText(this@Home,"Edge gestures re-enabled",Toast.LENGTH_SHORT).show()
+                                pane=""
+                            }else{
+                                pane="";launch(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            }
+                        }
                         Action("Open Accessibility",Icons.Rounded.Settings){pane="";launch(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))}
+                        Action("Restore system navigation bar",Icons.Rounded.Undo){
+                            prefs.edit().putBoolean("edgesWanted",false).apply()
+                            runCatching{Settings.Global.putInt(contentResolver,"force_fsg_nav_bar",0)}
+                            Toast.makeText(this@Home,"Navigation bar restored",Toast.LENGTH_SHORT).show()
+                            pane=""
+                        }
                     }
                     "access"->{
                         Text("Notification access",M.padding(16.dp),style=MaterialTheme.typography.headlineSmall)

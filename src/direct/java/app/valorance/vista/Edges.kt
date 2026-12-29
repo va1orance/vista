@@ -348,24 +348,51 @@ class Edges: AccessibilityService(){
     private var guide:Guide?=null
     private var leftGuide:SideGuide?=null
     private var rightGuide:SideGuide?=null
+    private var setupRetries=0
+    private val retrySetup=Runnable{setup()}
+    private fun setNavHidden(hidden:Boolean){
+        runCatching{
+            android.provider.Settings.Global.putInt(contentResolver,"force_fsg_nav_bar",if(hidden)1 else 0)
+            if(hidden)android.provider.Settings.Global.putInt(contentResolver,"hide_gesture_line",1)
+        }
+    }
+    private fun isServiceEnabled():Boolean{
+        val enabled=runCatching{
+            android.provider.Settings.Secure.getString(
+                contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull().orEmpty()
+        val full="$packageName/${Edges::class.java.name}"
+        val short="$packageName/.Edges"
+        return enabled.split(':').any{it.equals(full,true)||it.equals(short,true)}
+    }
     override fun onInterrupt(){timer.removeCallbacksAndMessages(null);guide?.dismiss();leftGuide?.hide();rightGuide?.hide()}
     override fun onServiceConnected(){
-        runCatching{
-            android.provider.Settings.Global.putInt(contentResolver,"force_fsg_nav_bar",1)
-            android.provider.Settings.Global.putInt(contentResolver,"hide_gesture_line",1)
-        }
+        getSharedPreferences("vista",MODE_PRIVATE).edit().putBoolean("edgesWanted",true).apply()
+        setupRetries=0
         seedRecentApps()
         setup()
     }
     override fun onConfigurationChanged(newConfig:Configuration){
         super.onConfigurationChanged(newConfig)
-        if(strips.isNotEmpty())setup()
+        setupRetries=0
+        setup()
     }
     private fun release(){
         onInterrupt()
         strips.forEach{runCatching{windows.removeViewImmediate(it)}};strips.clear();guide=null;leftGuide=null;rightGuide=null
     }
-    override fun onDestroy(){release();super.onDestroy()}
+    override fun onUnbind(intent:Intent?):Boolean{
+        release()
+        if(!isServiceEnabled())setNavHidden(false)
+        return super.onUnbind(intent)
+    }
+    override fun onDestroy(){
+        release()
+        if(!isServiceEnabled())setNavHidden(false)
+        super.onDestroy()
+    }
     private fun setup(){
         release()
         try{
@@ -382,10 +409,18 @@ class Edges: AccessibilityService(){
             windows.addView(g,params);strips.add(g);guide=g
             leftGuide=addSideGuide(Gravity.LEFT,-1,d)
             rightGuide=addSideGuide(Gravity.RIGHT,1,d)
+            setupRetries=0
+            setNavHidden(true)
         }catch(e:RuntimeException){
             release()
-            Toast.makeText(this,"Edge gestures unavailable",Toast.LENGTH_LONG).show()
-            disableSelf()
+            if(setupRetries<6){
+                setupRetries++
+                timer.postDelayed(retrySetup,250L*setupRetries)
+            }else{
+                // Never call disableSelf() — restore system nav bar as failsafe so user is never stranded.
+                setNavHidden(false)
+                Toast.makeText(this,"Edge gestures temporarily unavailable — nav bar restored",Toast.LENGTH_LONG).show()
+            }
         }
     }
     private fun addSideGuide(edge:Int,side:Int,d:Float):SideGuide{
