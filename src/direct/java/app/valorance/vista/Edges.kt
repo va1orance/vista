@@ -2,8 +2,10 @@ package app.valorance.vista
 import android.accessibilityservice.AccessibilityService
 import android.animation.ValueAnimator
 import android.app.KeyguardManager
+import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.graphics.*
 import android.graphics.drawable.Drawable
@@ -28,11 +30,10 @@ class Edges: AccessibilityService(){
     private var pending:String?=null
     private var until=0L
     private var activePkg:String?=null
-    private var inSwitchSession=false
-    private var lastSeedAt=0L
+    private var lastScanUp=0L
+    private var lastEventWall=0L
     private var defaultHomePkg:String?=null
     private var homePkgsAt=0L
-    private val settleTask=Runnable{settleCursor()}
     private val browsers=setOf(
         "com.vivaldi.browser","com.android.chrome","com.brave.browser",
         "com.microsoft.emmx","com.kiwibrowser.browser","com.opera.browser",
@@ -59,17 +60,24 @@ class Edges: AccessibilityService(){
         }
         return pkg==defaultHomePkg
     }
-    private fun settleCursor(){
-        inSwitchSession=false
-        val idx=cursor
-        if(idx in 1 until apps.size){
-            val pkg=apps[idx]
-            if(pkg==activePkg || rootInActiveWindow?.packageName?.toString()==pkg){
-                apps.removeAt(idx)
-                apps.add(0,pkg)
-                cursor=0
-            }
+    private fun isAppOpenable(pkg:String,imes:Set<String>?=null):Boolean{
+        if(pkg==packageName||isIgnored(pkg))return false
+        if(imes!=null){if(pkg in imes)return false} else if(isIme(pkg))return false
+        if(packageManager.getLaunchIntentForPackage(pkg)==null)return false
+        val stopped=runCatching{
+            (packageManager.getApplicationInfo(pkg,0).flags and ApplicationInfo.FLAG_STOPPED)!=0
+        }.getOrDefault(true)
+        return !stopped
+    }
+    private fun appendIfNew(pkg:String):Int{
+        val existing=apps.indexOf(pkg)
+        if(existing>=0)return existing
+        if(apps.size>=12){
+            apps.removeAt(0)
+            if(cursor>0)cursor-- else if(cursor==0)cursor=-1
         }
+        apps.add(pkg)
+        return apps.lastIndex
     }
     override fun onAccessibilityEvent(event:AccessibilityEvent?){
         if(event?.eventType!=AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || locked())return
@@ -80,53 +88,68 @@ class Edges: AccessibilityService(){
         activePkg=name
         if(pending==name){
             pending=null
+            val idx=apps.indexOf(name)
+            if(idx>=0)cursor=idx
             return
         }
         pending=null
         if(name==packageName){
             cursor=-1
-            inSwitchSession=false
-            timer.removeCallbacks(settleTask)
             return
         }
-        if(apps.getOrNull(cursor)==name)return
+        val existing=apps.indexOf(name)
+        if(existing>=0){
+            cursor=existing
+            return
+        }
         if(packageManager.getLaunchIntentForPackage(name)==null)return
-        inSwitchSession=false
-        timer.removeCallbacks(settleTask)
-        apps.remove(name)
-        apps.add(0,name)
-        if(apps.size>12)apps.removeAt(12)
-        cursor=0
+        cursor=appendIfNew(name)
     }
-    private fun seedRecentApps(force:Boolean=false){
+    private fun scanOpenApps(force:Boolean=false){
         val nowUp=android.os.SystemClock.uptimeMillis()
-        if(!force && (inSwitchSession || nowUp-lastSeedAt<3000L))return
-        lastSeedAt=nowUp
-        // Remove uninstalled/unlaunchable entries while preserving cursor
+        if(!force && nowUp-lastScanUp<2000L)return
+        lastScanUp=nowUp
+        val imes=getSystemService(InputMethodManager::class.java)?.enabledInputMethodList?.map{it.packageName}?.toSet()?:emptySet()
+        // Prune closed (stopped) or uninstalled apps without changing remaining order
         var i=0
         while(i<apps.size){
             val pkg=apps[i]
-            if(pkg==packageName||isIgnored(pkg)||isIme(pkg)||packageManager.getLaunchIntentForPackage(pkg)==null){
+            if(!isAppOpenable(pkg,imes)){
                 apps.removeAt(i)
                 if(cursor==i)cursor=-1 else if(cursor>i)cursor--
             }else i++
         }
         val usm=getSystemService(UsageStatsManager::class.java)?:return
-        val imes=getSystemService(InputMethodManager::class.java)?.enabledInputMethodList?.map{it.packageName}?.toSet()?:emptySet()
-        val now=System.currentTimeMillis()
-        val stats=runCatching{usm.queryUsageStats(UsageStatsManager.INTERVAL_BEST,now-86_400_000L,now)}.getOrNull()?:return
-        val ranked=stats.filter{it.lastTimeUsed>0L}
-            .groupBy{it.packageName}
-            .mapValues{(_,v)->v.maxOf{it.lastTimeUsed}}
-            .entries.sortedByDescending{it.value}
-            .map{it.key}
-            .filter{pkg->
-                pkg!=packageName&&!isIgnored(pkg)&&pkg !in imes&&
-                    packageManager.getLaunchIntentForPackage(pkg)!=null
+        val nowWall=System.currentTimeMillis()
+        val windowStart=if(lastEventWall>0L && !force) (lastEventWall-1000L).coerceAtLeast(nowWall-60_000L) else nowWall-6*3_600_000L
+        lastEventWall=nowWall
+        val openedOrder=LinkedHashSet<String>()
+        runCatching{
+            val events=usm.queryEvents(windowStart,nowWall)
+            val ev=UsageEvents.Event()
+            while(events.hasNextEvent()){
+                events.getNextEvent(ev)
+                if(ev.eventType==UsageEvents.Event.ACTIVITY_RESUMED){
+                    val pkg=ev.packageName?:continue
+                    if(isAppOpenable(pkg,imes))openedOrder.add(pkg)
+                }
             }
-            .take(12)
-        for(pkg in ranked){
-            if(pkg !in apps && apps.size<12)apps.add(pkg)
+        }
+        if(openedOrder.isEmpty() && apps.isEmpty()){
+            val stats=runCatching{usm.queryUsageStats(UsageStatsManager.INTERVAL_BEST,nowWall-86_400_000L,nowWall)}.getOrNull()
+            stats?.filter{it.lastTimeUsed>0L}
+                ?.groupBy{it.packageName}
+                ?.mapValues{(_,v)->v.maxOf{it.lastTimeUsed}}
+                ?.entries?.sortedBy{it.value} // oldest first, newest last
+                ?.map{it.key}
+                ?.filter{isAppOpenable(it,imes)}
+                ?.takeLast(12)
+                ?.forEach{openedOrder.add(it)}
+        }
+        for(pkg in openedOrder){
+            if(pkg !in apps){
+                appendIfNew(pkg)
+            }
         }
     }
     private fun syncCursor(){
@@ -139,9 +162,7 @@ class Edges: AccessibilityService(){
         val idx=apps.indexOf(fg)
         if(idx>=0){cursor=idx;return}
         if(packageManager.getLaunchIntentForPackage(fg)!=null){
-            apps.add(0,fg)
-            if(apps.size>12)apps.removeAt(12)
-            cursor=0
+            cursor=appendIfNew(fg)
         }
     }
     private fun appInfo(pkg:String?):Pair<String,Drawable?>{
@@ -171,9 +192,9 @@ class Edges: AccessibilityService(){
         if(count<=0)return -1
         if(step==0)return if(baseCursor in 0 until count)baseCursor else -1
         return if(baseCursor in 0 until count){
-            if(count==1)0 else Math.floorMod(baseCursor+step,count)
+            if(count==1)0 else Math.floorMod(baseCursor-step,count)
         }else{
-            if(step>0)Math.floorMod(step-1,count) else Math.floorMod(count+step,count)
+            if(step>0)Math.floorMod(count-step,count) else Math.floorMod(-step-1,count)
         }
     }
     private fun switchToPackage(name:String):Boolean{
@@ -184,9 +205,6 @@ class Edges: AccessibilityService(){
             until=android.os.SystemClock.uptimeMillis()+1800L
             val idx=apps.indexOf(name)
             if(idx>=0)cursor=idx
-            inSwitchSession=true
-            timer.removeCallbacks(settleTask)
-            timer.postDelayed(settleTask,4000L)
             true
         }else false
     }
@@ -489,7 +507,7 @@ class Edges: AccessibilityService(){
     override fun onServiceConnected(){
         getSharedPreferences("vista",MODE_PRIVATE).edit().putBoolean("edgesWanted",true).apply()
         setupRetries=0
-        seedRecentApps(force=true)
+        scanOpenApps(force=true)
         setup()
     }
     override fun onConfigurationChanged(newConfig:Configuration){
@@ -586,7 +604,7 @@ class Edges: AccessibilityService(){
                 MotionEvent.ACTION_DOWN->{
                     timer.removeCallbacks(hold);x=e.rawX;y=e.rawY;vertical=false;horizMode=false;armed=false;fired=false;swapStep=0;swapTargetIdx=-1
                     if(side==0){
-                        seedRecentApps()
+                        scanOpenApps()
                         syncCursor()
                         startCursor=cursor
                         swapItems=apps.map{pkg->val (t,ic)=appInfo(pkg);SwitchItem(pkg,t,ic)}
