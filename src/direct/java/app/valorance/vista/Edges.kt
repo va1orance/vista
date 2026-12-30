@@ -16,16 +16,23 @@ import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class Edges: AccessibilityService(){
     private val windows by lazy {getSystemService(WindowManager::class.java)}
     private val strips=mutableListOf<View>()
     private val timer=Handler(Looper.getMainLooper())
     private val apps=mutableListOf<String>()
+    private val infoCache=LinkedHashMap<String,Pair<String,Drawable?>>()
     private var cursor=-1
     private var pending:String?=null
     private var until=0L
     private var activePkg:String?=null
+    private var inSwitchSession=false
+    private var lastSeedAt=0L
+    private var defaultHomePkg:String?=null
+    private var homePkgsAt=0L
+    private val settleTask=Runnable{settleCursor()}
     private val browsers=setOf(
         "com.vivaldi.browser","com.android.chrome","com.brave.browser",
         "com.microsoft.emmx","com.kiwibrowser.browser","com.opera.browser",
@@ -36,42 +43,98 @@ class Edges: AccessibilityService(){
         val imm=getSystemService(InputMethodManager::class.java)?:return false
         return imm.enabledInputMethodList.any{it.packageName==pkg}
     }
+    private fun isIgnored(pkg:String):Boolean{
+        if(pkg=="com.android.systemui"||pkg=="com.miui.home"||pkg=="android"||
+            pkg=="com.android.launcher3"||pkg=="com.google.android.apps.nexuslauncher"||
+            pkg=="com.sec.android.app.launcher"||pkg=="com.oneplus.launcher"||
+            pkg=="com.oppo.launcher"||pkg=="com.huawei.android.launcher")return true
+        val now=android.os.SystemClock.uptimeMillis()
+        if(now-homePkgsAt>60_000L){
+            homePkgsAt=now
+            val intent=Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val resolved=runCatching{
+                packageManager.resolveActivity(intent,android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+            }.getOrNull()
+            defaultHomePkg=if(resolved!=null && resolved!="android" && resolved!="com.android.settings" && resolved!=packageName) resolved else null
+        }
+        return pkg==defaultHomePkg
+    }
+    private fun settleCursor(){
+        inSwitchSession=false
+        val idx=cursor
+        if(idx in 1 until apps.size){
+            val pkg=apps[idx]
+            if(pkg==activePkg || rootInActiveWindow?.packageName?.toString()==pkg){
+                apps.removeAt(idx)
+                apps.add(0,pkg)
+                cursor=0
+            }
+        }
+    }
     override fun onAccessibilityEvent(event:AccessibilityEvent?){
         if(event?.eventType!=AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || locked())return
         val name=event.packageName?.toString()?:return
-        if(name=="com.android.systemui"||name=="com.miui.home"||name=="android"||isIme(name))return
+        if(isIgnored(name)||isIme(name))return
+        val now=android.os.SystemClock.uptimeMillis()
+        if(pending!=null && now<until && pending!=name)return
         activePkg=name
-        if(pending!=null && android.os.SystemClock.uptimeMillis()<until && pending!=name)return
+        if(pending==name){
+            pending=null
+            return
+        }
         pending=null
-        if(name==packageName){cursor=-1;return}
-        if(apps.getOrNull(cursor)==name || packageManager.getLaunchIntentForPackage(name)==null)return
-        apps.remove(name);apps.add(0,name)
+        if(name==packageName){
+            cursor=-1
+            inSwitchSession=false
+            timer.removeCallbacks(settleTask)
+            return
+        }
+        if(apps.getOrNull(cursor)==name)return
+        if(packageManager.getLaunchIntentForPackage(name)==null)return
+        inSwitchSession=false
+        timer.removeCallbacks(settleTask)
+        apps.remove(name)
+        apps.add(0,name)
         if(apps.size>12)apps.removeAt(12)
         cursor=0
     }
-    private fun seedRecentApps(){
+    private fun seedRecentApps(force:Boolean=false){
+        val nowUp=android.os.SystemClock.uptimeMillis()
+        if(!force && (inSwitchSession || nowUp-lastSeedAt<3000L))return
+        lastSeedAt=nowUp
+        // Remove uninstalled/unlaunchable entries while preserving cursor
+        var i=0
+        while(i<apps.size){
+            val pkg=apps[i]
+            if(pkg==packageName||isIgnored(pkg)||isIme(pkg)||packageManager.getLaunchIntentForPackage(pkg)==null){
+                apps.removeAt(i)
+                if(cursor==i)cursor=-1 else if(cursor>i)cursor--
+            }else i++
+        }
         val usm=getSystemService(UsageStatsManager::class.java)?:return
         val imes=getSystemService(InputMethodManager::class.java)?.enabledInputMethodList?.map{it.packageName}?.toSet()?:emptySet()
         val now=System.currentTimeMillis()
-        val stats=runCatching{usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY,now-86_400_000L,now)}.getOrNull()?:return
+        val stats=runCatching{usm.queryUsageStats(UsageStatsManager.INTERVAL_BEST,now-86_400_000L,now)}.getOrNull()?:return
         val ranked=stats.filter{it.lastTimeUsed>0L}
             .groupBy{it.packageName}
             .mapValues{(_,v)->v.maxOf{it.lastTimeUsed}}
             .entries.sortedByDescending{it.value}
             .map{it.key}
             .filter{pkg->
-                pkg!=packageName&&pkg!="com.android.systemui"&&pkg!="com.miui.home"&&pkg!="android"&&pkg !in imes&&
+                pkg!=packageName&&!isIgnored(pkg)&&pkg !in imes&&
                     packageManager.getLaunchIntentForPackage(pkg)!=null
             }
             .take(12)
-        if(ranked.isEmpty())return
         for(pkg in ranked){
             if(pkg !in apps && apps.size<12)apps.add(pkg)
         }
     }
     private fun syncCursor(){
+        val now=android.os.SystemClock.uptimeMillis()
+        if(pending!=null && now<until)return
         val fg=rootInActiveWindow?.packageName?.toString()?:activePkg
-        if(fg==null||fg=="com.android.systemui"||fg=="com.miui.home"||fg=="android"||isIme(fg))return
+        if(fg==null||isIgnored(fg)||isIme(fg))return
+        activePkg=fg
         if(fg==packageName){cursor=-1;return}
         val idx=apps.indexOf(fg)
         if(idx>=0){cursor=idx;return}
@@ -81,37 +144,51 @@ class Edges: AccessibilityService(){
             cursor=0
         }
     }
-    private fun peekApp(step:Int):String?{
-        var index=cursor+step
-        while(index in apps.indices){
-            val name=apps[index]
-            if(packageManager.getLaunchIntentForPackage(name)!=null)return name
-            index+=step
-        }
-        return null
-    }
     private fun appInfo(pkg:String?):Pair<String,Drawable?>{
         if(pkg==null)return "" to null
-        return runCatching{
+        infoCache[pkg]?.let{return it}
+        val res=runCatching{
             val ai=packageManager.getApplicationInfo(pkg,0)
             packageManager.getApplicationLabel(ai).toString() to packageManager.getApplicationIcon(ai)
         }.getOrElse{"" to null}
+        if(infoCache.size>24)infoCache.remove(infoCache.keys.first())
+        infoCache[pkg]=res
+        return res
     }
-    private fun switchApp(step:Int):Boolean{
-        var index=cursor+step
-        while(index in apps.indices){
-            val name=apps[index]
-            val intent=packageManager.getLaunchIntentForPackage(name)
-            if(intent!=null && runCatching{
-                startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }.isSuccess){
-                pending=name;until=android.os.SystemClock.uptimeMillis()+850
-                cursor=index
-                return true
-            }
-            index+=step
+    private fun stepFromDx(dxDp:Float):Int{
+        val mag=abs(dxDp)
+        if(mag<30f)return 0
+        val sign=if(dxDp>0f)1 else -1
+        return sign*(1+((mag-30f)/52f).toInt())
+    }
+    private fun fractionalStep(dxDp:Float):Float{
+        val mag=abs(dxDp)
+        if(mag<12f)return 0f
+        val sign=if(dxDp>0f)1f else -1f
+        return if(mag<=30f) sign*((mag-12f)/18f)*0.5f else sign*(0.5f+(mag-30f)/52f)
+    }
+    private fun targetIndex(baseCursor:Int,step:Int,count:Int):Int{
+        if(count<=0)return -1
+        if(step==0)return if(baseCursor in 0 until count)baseCursor else -1
+        return if(baseCursor in 0 until count){
+            if(count==1)0 else Math.floorMod(baseCursor+step,count)
+        }else{
+            if(step>0)Math.floorMod(step-1,count) else Math.floorMod(count+step,count)
         }
-        return false
+    }
+    private fun switchToPackage(name:String):Boolean{
+        val intent=packageManager.getLaunchIntentForPackage(name)?:return false
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return if(runCatching{startActivity(intent)}.isSuccess){
+            pending=name
+            until=android.os.SystemClock.uptimeMillis()+1800L
+            val idx=apps.indexOf(name)
+            if(idx>=0)cursor=idx
+            inSwitchSession=true
+            timer.removeCallbacks(settleTask)
+            timer.postDelayed(settleTask,4000L)
+            true
+        }else false
     }
     private fun findForwardNode(root:AccessibilityNodeInfo?,pkg:String):AccessibilityNodeInfo?{
         if(root==null)return null
@@ -169,17 +246,26 @@ class Edges: AccessibilityService(){
         }
         v.performHapticFeedback(HapticFeedbackConstants.REJECT)
     }
+    private data class SwitchItem(val pkg:String,val label:String,val icon:Drawable?)
     private inner class Guide:View(this@Edges){
         private val d=resources.displayMetrics.density
         private val fill=Paint(Paint.ANTI_ALIAS_FLAG)
         private val border=Paint(Paint.ANTI_ALIAS_FLAG).apply{style=Paint.Style.STROKE;strokeWidth=1.2f*d}
+        private val ring=Paint(Paint.ANTI_ALIAS_FLAG).apply{style=Paint.Style.STROKE;strokeWidth=2f*d}
         private val labelPaint=Paint(Paint.ANTI_ALIAS_FLAG).apply{textAlign=Paint.Align.CENTER;textSize=13f*d;typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL)}
+        private val pillPath=Path()
+        private val pillRect=RectF()
         private var lift=0f
         private var drift=0f
         private var ready=false
         private var swapMode=false
         private var cardTitle=""
         private var cardIcon:Drawable?=null
+        private var swapItems:List<SwitchItem> = emptyList()
+        private var swapBaseCursor=-1
+        private var swapFrac=0f
+        private var swapStep=0
+        private var swapTargetIdx=-1
         private var anim:ValueAnimator?=null
         init{importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO;alpha=0f}
         fun moveVertical(x:Float,y:Float,armed:Boolean,title:String,icon:Drawable?){
@@ -190,12 +276,16 @@ class Edges: AccessibilityService(){
             ready=armed;cardTitle=title;cardIcon=icon
             alpha=1f;invalidate()
         }
-        fun moveHorizontal(x:Float,armed:Boolean,title:String,icon:Drawable?){
+        fun moveHorizontal(frac:Float,baseCursor:Int,step:Int,targetIdx:Int,armed:Boolean,items:List<SwitchItem>){
             anim?.cancel();animate().cancel()
             swapMode=true
             lift=0f
-            drift=x.coerceIn(-120f,120f)*d
-            ready=armed;cardTitle=title;cardIcon=icon
+            swapFrac=frac
+            swapBaseCursor=baseCursor
+            swapStep=step
+            swapTargetIdx=targetIdx
+            swapItems=items
+            ready=armed
             alpha=1f;invalidate()
         }
         fun dismiss(flingUp:Boolean=false){
@@ -218,28 +308,56 @@ class Edges: AccessibilityService(){
         }
         override fun onDraw(c:Canvas){
             if(swapMode){
-                val t=(abs(drift)/(72f*d)).coerceIn(0f,1f)
-                if(t<=0.05f)return
-                val cx=width/2f+drift*0.55f
-                val cy=height-48f*d
-                val w=(74f+26f*t)*d
-                val h=24f*d
-                fill.color=0xeb141d26.toInt()
-                c.drawRoundRect(cx-w,cy-h,cx+w,cy+h,h,h,fill)
+                if(swapItems.isEmpty())return
+                val cx=width/2f
+                val slotSpacing=50f*d
+                val visibleSlots=if(swapItems.size>=3)5 else if(swapItems.size==2)3 else 1
+                val halfW=(visibleSlots*slotSpacing*0.5f+18f*d).coerceAtMost(width*0.46f)
+                val top=height-118f*d
+                val bottom=height-38f*d
+                val radius=24f*d
+                pillRect.set(cx-halfW,top,cx+halfW,bottom)
+                fill.color=0xee141d26.toInt()
+                c.drawRoundRect(pillRect,radius,radius,fill)
                 border.color=if(ready)0xccffab75.toInt() else 0x55ffefda.toInt()
-                c.drawRoundRect(cx-w,cy-h,cx+w,cy+h,h,h,border)
-                var textX=cx
-                cardIcon?.let{ic->
-                    val sz=(24f*d).toInt()
-                    val ix=(cx-w+14f*d).toInt()
-                    val iy=(cy-sz/2f).toInt()
-                    ic.setBounds(ix,iy,ix+sz,iy+sz)
-                    ic.draw(c)
-                    textX=cx+12f*d
+                c.drawRoundRect(pillRect,radius,radius,border)
+
+                val iconCy=top+30f*d
+                pillPath.reset()
+                pillPath.addRoundRect(pillRect,radius,radius,Path.Direction.CW)
+                c.save()
+                c.clipPath(pillPath)
+                val centerK=swapFrac.roundToInt()
+                val halfSpan=if(swapItems.size>=3)2 else if(swapItems.size==2||swapBaseCursor<0)1 else 0
+                for(k in (centerK-halfSpan)..(centerK+halfSpan)){
+                    val idx=targetIndex(swapBaseCursor,k,swapItems.size)
+                    if(idx !in swapItems.indices)continue
+                    val dist=abs(swapFrac-k)
+                    val slotX=cx+(swapFrac-k)*slotSpacing
+                    val scale=(1.15f-0.24f*dist.coerceIn(0f,1.5f))
+                    val itemAlpha=((1f-(dist-1.35f)/1.0f).coerceIn(0f,1f)*255f).toInt()
+                    if(itemAlpha<=4)continue
+                    val sz=(28f*d*scale).toInt()
+                    if(k==swapStep && ready){
+                        ring.color=0xeeffab75.toInt()
+                        c.drawCircle(slotX,iconCy,sz*0.5f+4.5f*d,ring)
+                    }
+                    swapItems[idx].icon?.let{ic->
+                        ic.alpha=itemAlpha
+                        val ix=(slotX-sz/2f).toInt()
+                        val iy=(iconCy-sz/2f).toInt()
+                        ic.setBounds(ix,iy,ix+sz,iy+sz)
+                        ic.draw(c)
+                        ic.alpha=255
+                    }
                 }
-                labelPaint.color=if(ready)0xffffab75.toInt() else 0xffffefda.toInt()
-                val txt=if(cardTitle.isNotEmpty())cardTitle.take(14) else if(drift>0)"Previous" else "Next"
-                c.drawText(txt,textX,cy+4.5f*d,labelPaint)
+                c.restore()
+
+                val label=swapItems.getOrNull(swapTargetIdx)?.label.orEmpty()
+                if(label.isNotEmpty()){
+                    labelPaint.color=if(ready)0xffffab75.toInt() else 0xccffefda.toInt()
+                    c.drawText(label.take(22),cx,bottom-12f*d,labelPaint)
+                }
                 return
             }
             val cx=width/2f+drift*0.42f
@@ -371,7 +489,7 @@ class Edges: AccessibilityService(){
     override fun onServiceConnected(){
         getSharedPreferences("vista",MODE_PRIVATE).edit().putBoolean("edgesWanted",true).apply()
         setupRetries=0
-        seedRecentApps()
+        seedRecentApps(force=true)
         setup()
     }
     override fun onConfigurationChanged(newConfig:Configuration){
@@ -400,7 +518,7 @@ class Edges: AccessibilityService(){
             val edgeH=((resources.displayMetrics.heightPixels/d)*0.72f).toInt().coerceIn(360,680)
             add(Gravity.LEFT or Gravity.BOTTOM,16,edgeH,-1,36)
             add(Gravity.RIGHT or Gravity.BOTTOM,16,edgeH,1,36)
-            add(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,246,14,0,0)
+            add(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,272,16,0,0)
             val g=Guide()
             val params=WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT,(d*340).toInt(),
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -445,7 +563,8 @@ class Edges: AccessibilityService(){
         v.importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
         var x=0f;var y=0f;var armed=false;var fired=false
         var cachedTitle="";var cachedIcon:Drawable?=null
-        var swapStep=0;var swapTitle="";var swapIcon:Drawable?=null
+        var swapStep=0;var swapTargetIdx=-1;var startCursor=-1;var horizMode=false
+        var swapItems:List<SwitchItem> = emptyList()
         fun fire(action:Int){
             if(!fired&&!getSystemService(KeyguardManager::class.java).isKeyguardLocked){
                 fired=true
@@ -465,10 +584,12 @@ class Edges: AccessibilityService(){
             val sg=if(side<0)leftGuide else rightGuide
             when(e.actionMasked){
                 MotionEvent.ACTION_DOWN->{
-                    timer.removeCallbacks(hold);x=e.rawX;y=e.rawY;vertical=false;armed=false;fired=false;swapStep=0
+                    timer.removeCallbacks(hold);x=e.rawX;y=e.rawY;vertical=false;horizMode=false;armed=false;fired=false;swapStep=0;swapTargetIdx=-1
                     if(side==0){
-                        if(apps.size<3)seedRecentApps()
+                        seedRecentApps()
                         syncCursor()
+                        startCursor=cursor
+                        swapItems=apps.map{pkg->val (t,ic)=appInfo(pkg);SwitchItem(pkg,t,ic)}
                         val fg=rootInActiveWindow?.packageName?.toString()?:activePkg
                         val (t,ic)=appInfo(fg)
                         cachedTitle=t;cachedIcon=ic
@@ -476,25 +597,27 @@ class Edges: AccessibilityService(){
                 }
                 MotionEvent.ACTION_MOVE->if(side==0){
                     lastUp=up;lastDx=dx
-                    val isVert=up>24&&up>=abs(dx)*0.9f
+                    val isVert=!horizMode && up>24&&up>=abs(dx)*0.9f
                     if(isVert){
                         val next=up>38
                         if(next&&!vertical)timer.postDelayed(hold,280)
                         if(!next){timer.removeCallbacks(hold);armed=false}
                         vertical=next
                         if(!locked()&&!fired)guide?.moveVertical(dx,up,armed,cachedTitle,cachedIcon)
-                    }else if(!locked()&&!fired&&abs(dx)>14){
+                    }else if(!locked()&&!fired&&(horizMode||abs(dx)>14)){
+                        horizMode=true
                         timer.removeCallbacks(hold);vertical=false
-                        val step=if(dx>0)1 else -1
-                        if(step!=swapStep){
-                            swapStep=step
-                            val (t,ic)=appInfo(peekApp(step))
-                            swapTitle=t;swapIcon=ic
+                        val frac=fractionalStep(dx)
+                        val step=stepFromDx(dx)
+                        val targetIdx=targetIndex(startCursor,step,swapItems.size)
+                        val nextArmed=step!=0 && targetIdx in swapItems.indices && (startCursor<0 || targetIdx!=startCursor)
+                        if(step!=swapStep && nextArmed){
+                            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         }
-                        val nextArmed=abs(dx)>52
-                        if(nextArmed&&!armed)v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        swapStep=step
+                        swapTargetIdx=targetIdx
                         armed=nextArmed
-                        guide?.moveHorizontal(dx,armed,swapTitle,swapIcon)
+                        guide?.moveHorizontal(frac,startCursor,step,targetIdx,armed,swapItems)
                     }
                 }else if(!locked()&&!fired){
                     val pull=-side*dx
@@ -510,13 +633,19 @@ class Edges: AccessibilityService(){
                 MotionEvent.ACTION_UP->{
                     timer.removeCallbacks(hold)
                     if(side==0){
-                        if(up>38&&up>abs(dx)){
+                        val finalHoriz=horizMode||(!vertical&&abs(dx)>=30f&&abs(dx)>abs(up))
+                        if(!finalHoriz&&up>38&&up>abs(dx)){
                             guide?.dismiss(flingUp=!armed)
                             fire(if(armed)GLOBAL_ACTION_RECENTS else GLOBAL_ACTION_HOME)
-                        }else if(!fired&&!locked()&&abs(dx)>52&&abs(dx)>abs(up)){
+                        }else if(!fired&&!locked()&&finalHoriz){
+                            val finalStep=stepFromDx(dx)
+                            val finalTarget=targetIndex(startCursor,finalStep,swapItems.size)
+                            val canSwitch=finalStep!=0 && finalTarget in swapItems.indices && (startCursor<0 || finalTarget!=startCursor)
                             guide?.dismiss(flingUp=false)
-                            if(switchApp(if(dx>0)1 else -1))v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            else v.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                            if(canSwitch){
+                                if(switchToPackage(swapItems[finalTarget].pkg))v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                else v.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                            }
                         }else{
                             guide?.dismiss(flingUp=false)
                         }
@@ -528,10 +657,10 @@ class Edges: AccessibilityService(){
                             else performForward(v)
                         }
                     }
-                    armed=false
+                    armed=false;horizMode=false
                 }
                 MotionEvent.ACTION_CANCEL,MotionEvent.ACTION_POINTER_DOWN->{
-                    timer.removeCallbacks(hold);armed=false;fired=true
+                    timer.removeCallbacks(hold);armed=false;horizMode=false;fired=true
                     if(side==0)guide?.dismiss(flingUp=false) else sg?.hide()
                 }
             }
