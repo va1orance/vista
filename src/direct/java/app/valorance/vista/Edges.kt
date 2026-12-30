@@ -188,14 +188,24 @@ class Edges: AccessibilityService(){
         val sign=if(dxDp>0f)1f else -1f
         return if(mag<=30f) sign*((mag-12f)/18f)*0.5f else sign*(0.5f+(mag-30f)/52f)
     }
+    private fun stepBounds(baseCursor:Int,count:Int):Pair<Int,Int>{
+        if(count<=0)return 0 to 0
+        return if(baseCursor in 0 until count) -(count-1-baseCursor) to baseCursor else 0 to count
+    }
+    private fun rubberBand(v:Float,lo:Float,hi:Float):Float=when{
+        v<lo->lo+(v-lo)*0.22f
+        v>hi->hi+(v-hi)*0.22f
+        else->v
+    }
+    private fun rawIndex(baseCursor:Int,step:Int,count:Int):Int{
+        if(count<=0)return -1
+        return if(baseCursor in 0 until count) baseCursor-step else count-step
+    }
     private fun targetIndex(baseCursor:Int,step:Int,count:Int):Int{
         if(count<=0)return -1
         if(step==0)return if(baseCursor in 0 until count)baseCursor else -1
-        return if(baseCursor in 0 until count){
-            if(count==1)0 else Math.floorMod(baseCursor-step,count)
-        }else{
-            if(step>0)Math.floorMod(count-step,count) else Math.floorMod(-step-1,count)
-        }
+        val idx=rawIndex(baseCursor,step,count)
+        return if(idx in 0 until count) idx else -1
     }
     private fun switchToPackage(name:String):Boolean{
         val intent=packageManager.getLaunchIntentForPackage(name)?:return false
@@ -329,7 +339,7 @@ class Edges: AccessibilityService(){
                 if(swapItems.isEmpty())return
                 val cx=width/2f
                 val slotSpacing=50f*d
-                val visibleSlots=if(swapItems.size>=3)5 else if(swapItems.size==2)3 else 1
+                val visibleSlots=swapItems.size.coerceIn(1,5)
                 val halfW=(visibleSlots*slotSpacing*0.5f+18f*d).coerceAtMost(width*0.46f)
                 val top=height-118f*d
                 val bottom=height-38f*d
@@ -346,9 +356,8 @@ class Edges: AccessibilityService(){
                 c.save()
                 c.clipPath(pillPath)
                 val centerK=swapFrac.roundToInt()
-                val halfSpan=if(swapItems.size>=3)2 else if(swapItems.size==2||swapBaseCursor<0)1 else 0
-                for(k in (centerK-halfSpan)..(centerK+halfSpan)){
-                    val idx=targetIndex(swapBaseCursor,k,swapItems.size)
+                for(k in (centerK-2)..(centerK+2)){
+                    val idx=rawIndex(swapBaseCursor,k,swapItems.size)
                     if(idx !in swapItems.indices)continue
                     val dist=abs(swapFrac-k)
                     val slotX=cx+(swapFrac-k)*slotSpacing
@@ -625,8 +634,9 @@ class Edges: AccessibilityService(){
                     }else if(!locked()&&!fired&&(horizMode||abs(dx)>14)){
                         horizMode=true
                         timer.removeCallbacks(hold);vertical=false
-                        val frac=fractionalStep(dx)
-                        val step=stepFromDx(dx)
+                        val (minStep,maxStep)=stepBounds(startCursor,swapItems.size)
+                        val frac=rubberBand(fractionalStep(dx),minStep.toFloat(),maxStep.toFloat())
+                        val step=stepFromDx(dx).coerceIn(minStep,maxStep)
                         val targetIdx=targetIndex(startCursor,step,swapItems.size)
                         val nextArmed=step!=0 && targetIdx in swapItems.indices && (startCursor<0 || targetIdx!=startCursor)
                         if(step!=swapStep && nextArmed){
@@ -656,7 +666,8 @@ class Edges: AccessibilityService(){
                             guide?.dismiss(flingUp=!armed)
                             fire(if(armed)GLOBAL_ACTION_RECENTS else GLOBAL_ACTION_HOME)
                         }else if(!fired&&!locked()&&finalHoriz){
-                            val finalStep=stepFromDx(dx)
+                            val (minStep,maxStep)=stepBounds(startCursor,swapItems.size)
+                            val finalStep=stepFromDx(dx).coerceIn(minStep,maxStep)
                             val finalTarget=targetIndex(startCursor,finalStep,swapItems.size)
                             val canSwitch=finalStep!=0 && finalTarget in swapItems.indices && (startCursor<0 || finalTarget!=startCursor)
                             guide?.dismiss(flingUp=false)
