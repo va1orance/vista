@@ -8,7 +8,7 @@ android {
  compileSdk 36
  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
  kotlinOptions { jvmTarget='17' }
- defaultConfig { applicationId 'app.valorance.vista'; minSdk 30; targetSdk 36; versionCode 29; versionName '1.0.6' }
+ defaultConfig { applicationId 'app.valorance.vista'; minSdk 30; targetSdk 36; versionCode 30; versionName '1.0.7' }
  buildFeatures { compose true; buildConfig true }
  flavorDimensions += 'distribution'
  productFlavors {

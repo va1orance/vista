@@ -590,7 +590,7 @@ class Edges: AccessibilityService(){
         v.importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
         var x=0f;var y=0f;var armed=false;var fired=false
         var cachedTitle="";var cachedIcon:Drawable?=null
-        var swapStep=0;var swapTargetIdx=-1;var startCursor=-1;var horizMode=false
+        var swapStep=0;var swapTargetIdx=-1;var startCursor=-1;var menuActive=false
         var swapItems:List<SwitchItem> = emptyList()
         fun fire(action:Int){
             if(!fired&&!getSystemService(KeyguardManager::class.java).isKeyguardLocked){
@@ -606,12 +606,27 @@ class Edges: AccessibilityService(){
                 v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             }
         }
+        val menuHold=Runnable{
+            if(side==0&&!vertical&&!fired&&!locked()&&lastUp<=24f&&swapItems.isNotEmpty()){
+                menuActive=true
+                val (minStep,maxStep)=stepBounds(startCursor,swapItems.size)
+                val frac=rubberBand(fractionalStep(lastDx),minStep.toFloat(),maxStep.toFloat())
+                val step=stepFromDx(lastDx).coerceIn(minStep,maxStep)
+                val targetIdx=targetIndex(startCursor,step,swapItems.size)
+                val nextArmed=step!=0 && targetIdx in swapItems.indices && (startCursor<0 || targetIdx!=startCursor)
+                swapStep=step;swapTargetIdx=targetIdx;armed=nextArmed
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                guide?.moveHorizontal(frac,startCursor,step,targetIdx,armed,swapItems)
+            }
+        }
         v.setOnTouchListener{_,e->
             val dx=(e.rawX-x)/density;val up=(y-e.rawY)/density
             val sg=if(side<0)leftGuide else rightGuide
             when(e.actionMasked){
                 MotionEvent.ACTION_DOWN->{
-                    timer.removeCallbacks(hold);x=e.rawX;y=e.rawY;vertical=false;horizMode=false;armed=false;fired=false;swapStep=0;swapTargetIdx=-1
+                    timer.removeCallbacks(hold);timer.removeCallbacks(menuHold)
+                    x=e.rawX;y=e.rawY;lastDx=0f;lastUp=0f
+                    vertical=false;menuActive=false;armed=false;fired=false;swapStep=0;swapTargetIdx=-1
                     if(side==0){
                         scanOpenApps()
                         syncCursor()
@@ -620,19 +635,20 @@ class Edges: AccessibilityService(){
                         val fg=rootInActiveWindow?.packageName?.toString()?:activePkg
                         val (t,ic)=appInfo(fg)
                         cachedTitle=t;cachedIcon=ic
+                        if(swapItems.isNotEmpty())timer.postDelayed(menuHold,220L)
                     }
                 }
                 MotionEvent.ACTION_MOVE->if(side==0){
                     lastUp=up;lastDx=dx
-                    val isVert=!horizMode && up>24&&up>=abs(dx)*0.9f
+                    val isVert=!menuActive && up>24&&up>=abs(dx)*0.9f
                     if(isVert){
+                        timer.removeCallbacks(menuHold)
                         val next=up>38
                         if(next&&!vertical)timer.postDelayed(hold,280)
                         if(!next){timer.removeCallbacks(hold);armed=false}
                         vertical=next
                         if(!locked()&&!fired)guide?.moveVertical(dx,up,armed,cachedTitle,cachedIcon)
-                    }else if(!locked()&&!fired&&(horizMode||abs(dx)>14)){
-                        horizMode=true
+                    }else if(menuActive&&!locked()&&!fired){
                         timer.removeCallbacks(hold);vertical=false
                         val (minStep,maxStep)=stepBounds(startCursor,swapItems.size)
                         val frac=rubberBand(fractionalStep(dx),minStep.toFloat(),maxStep.toFloat())
@@ -659,13 +675,12 @@ class Edges: AccessibilityService(){
                     }
                 }
                 MotionEvent.ACTION_UP->{
-                    timer.removeCallbacks(hold)
+                    timer.removeCallbacks(hold);timer.removeCallbacks(menuHold)
                     if(side==0){
-                        val finalHoriz=horizMode||(!vertical&&abs(dx)>=30f&&abs(dx)>abs(up))
-                        if(!finalHoriz&&up>38&&up>abs(dx)){
+                        if(!menuActive&&up>38&&up>abs(dx)){
                             guide?.dismiss(flingUp=!armed)
                             fire(if(armed)GLOBAL_ACTION_RECENTS else GLOBAL_ACTION_HOME)
-                        }else if(!fired&&!locked()&&finalHoriz){
+                        }else if(!fired&&!locked()&&menuActive){
                             val (minStep,maxStep)=stepBounds(startCursor,swapItems.size)
                             val finalStep=stepFromDx(dx).coerceIn(minStep,maxStep)
                             val finalTarget=targetIndex(startCursor,finalStep,swapItems.size)
@@ -674,6 +689,19 @@ class Edges: AccessibilityService(){
                             if(canSwitch){
                                 if(switchToPackage(swapItems[finalTarget].pkg))v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 else v.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                            }
+                        }else if(!fired&&!locked()&&!vertical&&abs(dx)>=28f&&abs(dx)>abs(up)){
+                            // Quick swipe: always move strictly 1 app in the swipe direction
+                            val (minStep,maxStep)=stepBounds(startCursor,swapItems.size)
+                            val quickStep=(if(dx>0f)1 else -1).coerceIn(minStep,maxStep)
+                            val quickTarget=targetIndex(startCursor,quickStep,swapItems.size)
+                            val canSwitch=quickStep!=0 && quickTarget in swapItems.indices && (startCursor<0 || quickTarget!=startCursor)
+                            guide?.dismiss(flingUp=false)
+                            if(canSwitch){
+                                if(switchToPackage(swapItems[quickTarget].pkg))v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                else v.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                            }else{
+                                v.performHapticFeedback(HapticFeedbackConstants.REJECT)
                             }
                         }else{
                             guide?.dismiss(flingUp=false)
@@ -686,10 +714,11 @@ class Edges: AccessibilityService(){
                             else performForward(v)
                         }
                     }
-                    armed=false;horizMode=false
+                    armed=false;menuActive=false
                 }
                 MotionEvent.ACTION_CANCEL,MotionEvent.ACTION_POINTER_DOWN->{
-                    timer.removeCallbacks(hold);armed=false;horizMode=false;fired=true
+                    timer.removeCallbacks(hold);timer.removeCallbacks(menuHold)
+                    armed=false;menuActive=false;fired=true
                     if(side==0)guide?.dismiss(flingUp=false) else sg?.hide()
                 }
             }
